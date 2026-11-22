@@ -5,8 +5,38 @@ import os
 import sys
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 import ansimin
+
+
+class TlsServerTests(unittest.TestCase):
+    def test_listener_defers_handshakes(self):
+        with ansimin.Server(('127.0.0.1', 0), ansimin.Handler, bind_and_activate=False) as server:
+            context = Mock(spec=ansimin.ssl.SSLContext)
+            listener = server.socket
+            server.enable_tls(context)
+            context.wrap_socket.assert_called_once_with(
+                listener, server_side=True, do_handshake_on_connect=False,
+            )
+            self.assertIs(server.socket, context.wrap_socket.return_value)
+            server.socket = listener
+
+    def test_worker_applies_handshake_deadline(self):
+        request = Mock(spec=ansimin.ssl.SSLSocket)
+        address = ('127.0.0.1', 12345)
+        with ansimin.Server(('127.0.0.1', 0), ansimin.Handler, bind_and_activate=False) as server:
+            with patch.object(ansimin.ThreadingHTTPServer, 'process_request_thread') as handle:
+                server.process_request_thread(request, address)
+                self.assertEqual(request.mock_calls, [
+                    call.settimeout(10), call.do_handshake(), call.settimeout(None),
+                ])
+                handle.assert_called_once_with(request, address)
+
+            request.do_handshake.side_effect = TimeoutError
+            with patch.object(ansimin.ThreadingHTTPServer, 'process_request_thread') as handle:
+                server.process_request_thread(request, address)
+                request.close.assert_called_once_with()
+                handle.assert_not_called()
 
 
 class WorkspaceTests(unittest.TestCase):
