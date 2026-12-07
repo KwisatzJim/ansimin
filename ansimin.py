@@ -24,6 +24,7 @@ from notifications import Notifications
 
 ROOT = Path(__file__).resolve().parent
 SESSION_LIFETIME_SECONDS = 7 * 24 * 60 * 60
+BACKUP_SIZE_LIMIT = 256 * 1024
 
 
 def inventory(workspace, executable):
@@ -97,6 +98,8 @@ class Playbooks:
             if save and ((original is None and expected is not None) or
                          (original is not None and revision(original) != expected)):
                 raise RuntimeError('This filename already exists or the file changed since you opened it. Reopen it before saving.')
+            if save and original is not None and len(original) > BACKUP_SIZE_LIMIT:
+                raise ValueError('The existing playbook exceeds the 256 KiB backup limit. Back it up and edit it on the controller.')
             temporary = None
             try:
                 with tempfile.NamedTemporaryFile(prefix='.ansimin-', suffix='.yml', dir=self.workspace, delete=False) as file:
@@ -230,7 +233,7 @@ class Backups:
         if not match or self.directory.is_symlink():
             raise ValueError('Invalid backup')
         path = self.directory / identifier
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > 262144:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > BACKUP_SIZE_LIMIT:
             raise ValueError('Backup is unavailable or exceeds 256 KiB')
         return {'id': identifier, 'name': match['name'],
                 'created': int(match['stamp']) / 1e9, 'size': path.stat().st_size}
@@ -255,8 +258,8 @@ class Backups:
             import stat
             if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
                 raise ValueError('Backup must be a regular file')
-            data = file.read(262145)
-        if len(data) > 262144:
+            data = file.read(BACKUP_SIZE_LIMIT + 1)
+        if len(data) > BACKUP_SIZE_LIMIT:
             raise ValueError('Backup exceeds 256 KiB')
         return {**metadata, 'content': data.decode(), 'revision': revision(data)}
 
@@ -264,7 +267,7 @@ class Backups:
         backup = self.read(identifier)
         target = (self.inventory_editor.path() if backup['name'] == 'inventory.ini'
                   else playbook_path(self.playbooks.workspace, backup['name']))
-        if target.exists() and (not target.is_file() or target.stat().st_size > 262144):
+        if target.exists() and (not target.is_file() or target.stat().st_size > BACKUP_SIZE_LIMIT):
             raise ValueError('Current file cannot be previewed')
         current = target.read_bytes() if target.exists() else None
         import difflib

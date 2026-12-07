@@ -1,7 +1,9 @@
 let backupPreview = null, backupBusy = false;
+let backupPreviewRequest = 0;
 const $ = id => document.getElementById(id);
 let selectedPlaybook = '', currentJob = null, polling = null, prepared = null;
 let viewedFile = null, editingFile = null, editorBusy = false;
+let playbookRequest = 0;
 let historyCursor = null, historyBusy = false, historyKey = null;
 let inventoryFile = null, inventoryBusy = false, validatedInventory = null, inventoryBaseline = null;
 let editingSchedule = null, scheduleBusy = false, scheduleRefreshing = false, scheduleRefreshed = 0;
@@ -95,7 +97,7 @@ async function load() {
     if (!polling) polling = setInterval(refreshJob, 1500);
   } catch(error) {if(error.status !== 401) $('message').textContent = error.message;}
 }
-function signedOut() {$('action-dialog').close('cancel'); selectTab('overview'); $('run-indicator').hidden = true; backupPreview = null; $('backup-list').replaceChildren(); $('backup-content').textContent = ''; $('backup-diff').textContent = ''; $('backup-preview').hidden = true; $('login').hidden = false; $('dashboard').hidden = true; $('logout').hidden = true; $('source').textContent = ''; $('password').value = ''; $('sudo-password').value = ''; $('stored-sudo-password').value = ''; $('stored-sudo-confirm').value = ''; $('run-dialog').close(); $('run-form').hidden = true; selectedPlaybook = ''; prepared = null; currentJob = null; historyKey = null; $('history-output').textContent = ''; $('history-detail').hidden = true; clearInterval(polling); polling = null;}
+function signedOut() {playbookRequest++; $('action-dialog').close('cancel'); selectTab('overview'); $('run-indicator').hidden = true; clearBackupPreview(); $('backup-list').replaceChildren(); $('backup-content').textContent = ''; $('backup-diff').textContent = ''; $('login').hidden = false; $('dashboard').hidden = true; $('logout').hidden = true; $('source').textContent = ''; $('password').value = ''; $('sudo-password').value = ''; $('stored-sudo-password').value = ''; $('stored-sudo-confirm').value = ''; $('run-dialog').close(); $('run-form').hidden = true; selectedPlaybook = ''; prepared = null; currentJob = null; historyKey = null; $('history-output').textContent = ''; $('history-detail').hidden = true; clearInterval(polling); polling = null;}
 $('login-form').onsubmit = async event => {event.preventDefault(); const password = $('password').value; $('password').value = ''; try {await api('/api/login', {password}); await load();} catch(error) {$('message').textContent = error.message;}};
 $('logout').onclick = async () => {try {await api('/api/logout', {}); $('stored-sudo-password').value = ''; $('stored-sudo-confirm').value = ''; signedOut();} catch(error) {$('message').textContent = error.message;}};
 const modeNames = {syntax: 'Syntax check', check: 'Check mode', run: 'Run playbook'};
@@ -185,6 +187,7 @@ function dirtyEditor() {
 }
 async function mayLeaveEditor() {return !editorBusy && (!dirtyEditor() || await confirmAction('Discard your unsaved playbook changes?'));}
 function showPlaybook(file) {
+  playbookRequest++;
   viewedFile = file; selectedPlaybook = file.name;
   $('filename').textContent = file.name; $('source').textContent = file.content;
   $('source').hidden = false; $('run-form').hidden = false; $('edit-playbook').hidden = false;
@@ -192,11 +195,23 @@ function showPlaybook(file) {
 }
 async function openPlaybook(name) {
   if (!(await mayLeaveEditor())) return;
-  try {showPlaybook(await api('/api/playbook/' + encodeURIComponent(name)));}
-  catch(error) {$('message').textContent = error.message; if(error.status === 401) signedOut();}
+  const request = ++playbookRequest;
+  const draft = editingFile;
+  const draftName = $('editor-name').value, draftContent = $('editor-content').value;
+  try {
+    const file = await api('/api/playbook/' + encodeURIComponent(name));
+    if (request !== playbookRequest || $('dashboard').hidden || editorBusy || draft !== editingFile) return;
+    if (draft && (draftName !== $('editor-name').value || draftContent !== $('editor-content').value)) return;
+    showPlaybook(file);
+  } catch(error) {
+    if (request !== playbookRequest || $('dashboard').hidden) return;
+    $('message').textContent = error.message;
+    if(error.status === 401) signedOut();
+  }
 }
 async function startEditor(file) {
   if (!(await mayLeaveEditor())) return;
+  playbookRequest++;
   editingFile = {...file};
   $('editor-name').value = file.name; $('editor-name').readOnly = file.revision !== null;
   $('editor-content').value = file.content;
@@ -491,9 +506,18 @@ $('test-notification').onclick = async () => {
 };
 
 
+function clearBackupPreview() {
+  backupPreviewRequest++;
+  backupPreview = null;
+  $('backup-preview').hidden = true;
+  $('restore-backup').disabled = true;
+  $('delete-backup').disabled = true;
+  $('download-backup').disabled = true;
+}
+
 async function refreshBackups() {
   if (backupBusy) return;
-  backupPreview = null; $('backup-preview').hidden = true;
+  clearBackupPreview();
   try {
     const result = await api('/api/backups');
     $('backup-list').replaceChildren(...result.backups.map(backup => {
@@ -505,10 +529,11 @@ async function refreshBackups() {
 }
 async function previewBackup(id) {
   if(backupBusy) return;
-  backupPreview = null; $('backup-preview').hidden = true;
+  clearBackupPreview();
+  const request = backupPreviewRequest;
   try {
     const result = await api('/api/backups/' + encodeURIComponent(id));
-    if($('dashboard').hidden) return;
+    if(request !== backupPreviewRequest || $('dashboard').hidden) return;
     backupPreview = result;
     $('backup-title').textContent = `${result.name} · ${runTime(result.created)}`;
     $('backup-diff').textContent = result.diff || 'The saved version matches the current file.';
@@ -516,7 +541,11 @@ async function previewBackup(id) {
     $('backup-preview').hidden = false;
     $('backup-status').textContent = 'Review the changes below. Minus lines are removed; plus lines are restored.';
     await refreshJob();
-  } catch(error) {$('backup-status').textContent = error.message; if(error.status === 401) signedOut();}
+  } catch(error) {
+    if(request !== backupPreviewRequest || $('dashboard').hidden) return;
+    $('backup-status').textContent = error.message;
+    if(error.status === 401) signedOut();
+  }
 }
 $('refresh-backups').onclick = refreshBackups;
 $('restore-backup').onclick = async () => {

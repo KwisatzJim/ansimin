@@ -101,3 +101,45 @@ test('backup deletion waits for confirmation, including repeated clicks', async 
   assert.equal(context.requests.length, 1);
   assert.equal(context.requests[0].path, '/api/backups/remove');
 });
+
+test('late playbook responses preserve the current draft', async () => {
+  const {run, nodes} = interfaceContext();
+  run("globalThis.pending = {}; api = path => new Promise(resolve => pending[path] = resolve);");
+  const older = run("openPlaybook('older.yml')");
+  const newer = run("openPlaybook('newer.yml')");
+  await Promise.resolve();
+  run("pending['/api/playbook/newer.yml']({name:'newer.yml', content:'saved', revision:'rev'})");
+  await newer;
+  await run('startEditor(viewedFile)');
+  nodes.get('editor-content').value = 'unsaved draft';
+  run("pending['/api/playbook/older.yml']({name:'older.yml', content:'old', revision:'rev'})");
+  await older;
+  assert.equal(run('editingFile.name'), 'newer.yml');
+  assert.equal(nodes.get('editor-content').value, 'unsaved draft');
+
+  const next = run("openPlaybook('next.yml')");
+  nodes.get('confirm-action').onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  nodes.get('editor-content').value = 'new edits after confirming';
+  run("pending['/api/playbook/next.yml']({name:'next.yml', content:'next', revision:'rev'})");
+  await next;
+  assert.equal(run('editingFile.name'), 'newer.yml');
+  assert.equal(nodes.get('editor-content').value, 'new edits after confirming');
+});
+
+test('backup preview keeps the latest selection when responses arrive out of order', async () => {
+  const {run, nodes} = interfaceContext();
+  run("globalThis.pending = {}; api = path => new Promise(resolve => pending[path] = resolve);");
+  const first = run("previewBackup('first')");
+  const second = run("previewBackup('second')");
+  assert.equal(nodes.get('backup-preview').hidden, true);
+  for (const id of ['restore-backup', 'delete-backup', 'download-backup']) {
+    assert.equal(nodes.get(id).disabled, true);
+  }
+  run("pending['/api/backups/second']({id:'second', name:'second.yml', created:0})");
+  await second;
+  run("pending['/api/backups/first']({id:'first', name:'first.yml', created:0})");
+  await first;
+  assert.equal(run('backupPreview.id'), 'second');
+  assert.match(nodes.get('backup-title').textContent, /^second\.yml/);
+});

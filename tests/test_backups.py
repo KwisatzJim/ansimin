@@ -74,6 +74,16 @@ class BackupTests(unittest.TestCase):
         self.path.write_bytes(b'x' * 262145)
         self.assertEqual(self.backups.list()['backups'], [])
 
+    def test_save_rejects_an_original_that_cannot_be_backed_up(self):
+        original = b'#' * (ansimin.BACKUP_SIZE_LIMIT + 1)
+        self.target.write_bytes(original)
+        with self.assertRaisesRegex(ValueError, 'exceeds the 256 KiB backup limit'):
+            self.playbooks.update({'name': self.target.name, 'content': self.current.decode(),
+                                   'revision': ansimin.revision(original)}, save=True)
+        self.assertEqual(self.target.read_bytes(), original)
+        self.process.assert_not_called()
+        self.assertEqual(len(self.backups.list()['backups']), 1)
+
     def test_deleted_playbook_can_be_restored_but_new_file_is_not_overwritten(self):
         self.target.unlink()
         payload = self.payload()
