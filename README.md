@@ -266,7 +266,7 @@ directly to the public internet. Use trusted administrators, devices, plugins,
 playbooks and inventories. There is one login, no role separation, no MFA and no
 built-in public hosting configuration.
 
-Sessions expire after an hour and on restart. Cookies are Secure, HttpOnly and
+Sessions expire seven days after sign-in or when Ansimin restarts. Cookies are Secure, HttpOnly and
 SameSite=Strict. Write requests require same-origin headers; logins have a global
 rate limit. TLS protects browser traffic. The server uses Python's standard-library
 HTTP implementation; this project has not undergone an independent security audit.

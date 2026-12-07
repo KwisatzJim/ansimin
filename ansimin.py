@@ -23,6 +23,7 @@ from schedules import Scheduler
 from notifications import Notifications
 
 ROOT = Path(__file__).resolve().parent
+SESSION_LIFETIME_SECONDS = 7 * 24 * 60 * 60
 
 
 def inventory(workspace, executable):
@@ -769,8 +770,8 @@ class Handler(BaseHTTPRequestHandler):
         token = secrets.token_urlsafe(32)
         with self.server.lock:
             self.server.sessions = {key: expiry for key, expiry in self.server.sessions.items() if expiry > now}
-            self.server.sessions[token] = now + 3600
-        self.reply(200, {}, cookie=f'ansimin={token}; Max-Age=3600; Path=/; Secure; HttpOnly; SameSite=Strict')
+            self.server.sessions[token] = now + SESSION_LIFETIME_SECONDS
+        self.reply(200, {}, cookie=f'ansimin={token}; Max-Age={SESSION_LIFETIME_SECONDS}; Path=/; Secure; HttpOnly; SameSite=Strict')
 
 
 def main():
