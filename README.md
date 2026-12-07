@@ -62,7 +62,7 @@ if your installation uses another path, such as Homebrew.
 sudo install -d -m 755 /opt/ansimin /opt/ansimin/web
 sudo install -m 644 ansimin.py stored_credentials.py schedules.py notifications.py /opt/ansimin/
 sudo install -m 755 become_password.py /opt/ansimin/
-sudo install -m 644 web/index.html web/app.js web/style.css /opt/ansimin/web/
+sudo install -m 644 web/index.html web/app.js web/style.css web/favicon.svg /opt/ansimin/web/
 ```
 
 Keep your Ansible workspace separate from the application. As the account that
@@ -157,6 +157,9 @@ Use explicit paths in systemd, as shown in the example.
 **Overview** contains inventory and the latest run. **Playbooks**, **Ad-hoc**,
 **Schedules**, **History**, **Backups** and **Settings** group the other controls.
 The scheduled credential is under Schedules; notifications are under Settings.
+Actions that need approval show their details with **Confirm** and **Cancel**
+buttons; Cancel or Escape leaves the action unapplied. Password verification
+still requires entering the password twice when saving a scheduled credential.
 The run indicator's **View run** opens output on Overview. Keyboard users can
 move among tabs with Left/Right, Home and End. Tab changes preserve drafts in
 memory; reloading or closing the page can discard them.
@@ -279,6 +282,7 @@ review what you stage before committing.
 ```sh
 python3 -m unittest discover -s tests -v
 node --check web/app.js
+node --test tests/test_web_confirmations.js
 ```
 
 Some Linux-only credential tests are skipped on macOS; encrypted-credential tests

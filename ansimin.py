@@ -619,9 +619,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.server.sessions.get(self.token(), 0) > time.monotonic()
 
     def do_GET(self):
-        if self.path in ('/', '/app.js', '/style.css'):
-            name = {'/': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css'}[self.path]
-            kind = {'index.html': 'text/html; charset=utf-8', 'app.js': 'text/javascript', 'style.css': 'text/css'}[name]
+        assets = {
+            '/': ('index.html', 'text/html; charset=utf-8'),
+            '/app.js': ('app.js', 'text/javascript'),
+            '/style.css': ('style.css', 'text/css'),
+            '/favicon.svg': ('favicon.svg', 'image/svg+xml'),
+        }
+        if self.path in assets:
+            name, kind = assets[self.path]
             return self.reply(200, (ROOT / 'web' / name).read_bytes(), kind)
         if not self.authorized():
             return self.reply(401, {'error': 'Sign in to continue'})

@@ -17,6 +17,27 @@ function element(tag, text, className) {
   if (className) node.className = className;
   return node;
 }
+let pendingConfirmation = null;
+function confirmAction(message) {
+  const dialog = $('action-dialog');
+  if (pendingConfirmation || $('dashboard').hidden) return Promise.resolve(false);
+  $('action-summary').textContent = message;
+  dialog.returnValue = '';
+  return new Promise(resolve => {
+    pendingConfirmation = resolve;
+    dialog.showModal();
+    $('cancel-action').focus();
+  });
+}
+$('confirm-action').onclick = () => $('action-dialog').close('confirm');
+$('cancel-action').onclick = () => $('action-dialog').close('cancel');
+$('action-dialog').addEventListener('close', () => {
+  const resolve = pendingConfirmation;
+  pendingConfirmation = null;
+  const confirmed = $('action-dialog').returnValue === 'confirm' && !$('dashboard').hidden;
+  $('action-summary').textContent = '';
+  if (resolve) resolve(confirmed);
+});
 const workspaceTabs = ['overview', 'playbooks', 'adhoc', 'schedules', 'history', 'backups', 'settings'];
 function selectTab(name, focus = false) {
   if(!workspaceTabs.includes(name)) return;
@@ -74,7 +95,7 @@ async function load() {
     if (!polling) polling = setInterval(refreshJob, 1500);
   } catch(error) {if(error.status !== 401) $('message').textContent = error.message;}
 }
-function signedOut() {selectTab('overview'); $('run-indicator').hidden = true; backupPreview = null; $('backup-list').replaceChildren(); $('backup-content').textContent = ''; $('backup-diff').textContent = ''; $('backup-preview').hidden = true; $('login').hidden = false; $('dashboard').hidden = true; $('logout').hidden = true; $('source').textContent = ''; $('password').value = ''; $('sudo-password').value = ''; $('stored-sudo-password').value = ''; $('stored-sudo-confirm').value = ''; $('run-dialog').close(); $('run-form').hidden = true; selectedPlaybook = ''; prepared = null; currentJob = null; historyKey = null; $('history-output').textContent = ''; $('history-detail').hidden = true; clearInterval(polling); polling = null;}
+function signedOut() {$('action-dialog').close('cancel'); selectTab('overview'); $('run-indicator').hidden = true; backupPreview = null; $('backup-list').replaceChildren(); $('backup-content').textContent = ''; $('backup-diff').textContent = ''; $('backup-preview').hidden = true; $('login').hidden = false; $('dashboard').hidden = true; $('logout').hidden = true; $('source').textContent = ''; $('password').value = ''; $('sudo-password').value = ''; $('stored-sudo-password').value = ''; $('stored-sudo-confirm').value = ''; $('run-dialog').close(); $('run-form').hidden = true; selectedPlaybook = ''; prepared = null; currentJob = null; historyKey = null; $('history-output').textContent = ''; $('history-detail').hidden = true; clearInterval(polling); polling = null;}
 $('login-form').onsubmit = async event => {event.preventDefault(); const password = $('password').value; $('password').value = ''; try {await api('/api/login', {password}); await load();} catch(error) {$('message').textContent = error.message;}};
 $('logout').onclick = async () => {try {await api('/api/logout', {}); $('stored-sudo-password').value = ''; $('stored-sudo-confirm').value = ''; signedOut();} catch(error) {$('message').textContent = error.message;}};
 const modeNames = {syntax: 'Syntax check', check: 'Check mode', run: 'Run playbook'};
@@ -162,7 +183,7 @@ load();
 function dirtyEditor() {
   return editingFile && ($('editor-content').value !== editingFile.content || $('editor-name').value !== editingFile.name);
 }
-function mayLeaveEditor() {return !editorBusy && (!dirtyEditor() || window.confirm('Discard your unsaved playbook changes?'));}
+async function mayLeaveEditor() {return !editorBusy && (!dirtyEditor() || await confirmAction('Discard your unsaved playbook changes?'));}
 function showPlaybook(file) {
   viewedFile = file; selectedPlaybook = file.name;
   $('filename').textContent = file.name; $('source').textContent = file.content;
@@ -170,12 +191,12 @@ function showPlaybook(file) {
   $('editor-form').hidden = true; editingFile = null;
 }
 async function openPlaybook(name) {
-  if (!mayLeaveEditor()) return;
+  if (!(await mayLeaveEditor())) return;
   try {showPlaybook(await api('/api/playbook/' + encodeURIComponent(name)));}
   catch(error) {$('message').textContent = error.message; if(error.status === 401) signedOut();}
 }
-function startEditor(file) {
-  if (!mayLeaveEditor()) return;
+async function startEditor(file) {
+  if (!(await mayLeaveEditor())) return;
   editingFile = {...file};
   $('editor-name').value = file.name; $('editor-name').readOnly = file.revision !== null;
   $('editor-content').value = file.content;
@@ -186,8 +207,8 @@ function startEditor(file) {
 }
 $('edit-playbook').onclick = () => {if(viewedFile) startEditor(viewedFile);};
 $('new-playbook').onclick = () => startEditor({name: '', revision: null, content: '---\n- name: My new playbook\n  hosts: all\n  gather_facts: false\n  tasks:\n    - name: Show a message\n      ansible.builtin.debug:\n        msg: "Hello from ansimin"\n'});
-$('cancel-edit').onclick = () => {
-  if (!mayLeaveEditor()) return;
+$('cancel-edit').onclick = async () => {
+  if (!(await mayLeaveEditor())) return;
   editingFile = null; $('editor-form').hidden = true;
   if (viewedFile) showPlaybook(viewedFile); else $('filename').textContent = '';
 };
@@ -265,7 +286,7 @@ $('close-history').onclick = () => {$('history-detail').hidden = true; $('histor
 
 function dirtyInventory() {return inventoryFile && $('inventory-content').value !== inventoryFile.content;}
 $('edit-inventory').onclick = async () => {
-  if (inventoryBusy || (dirtyInventory() && !window.confirm('Discard your unsaved inventory changes?'))) return;
+  if (inventoryBusy || (dirtyInventory() && !(await confirmAction('Discard your unsaved inventory changes?')))) return;
   try {
     const file = await api('/api/inventory');
     inventoryFile = file; validatedInventory = null;
@@ -279,8 +300,8 @@ $('inventory-content').oninput = () => {
   $('inventory-preview').hidden = true; $('inventory-diagnostics').hidden = true;
   $('inventory-status').textContent = 'Draft changed. Validate inventory before saving.';
 };
-$('cancel-inventory').onclick = () => {
-  if (inventoryBusy || (dirtyInventory() && !window.confirm('Discard your unsaved inventory changes?'))) return;
+$('cancel-inventory').onclick = async () => {
+  if (inventoryBusy || (dirtyInventory() && !(await confirmAction('Discard your unsaved inventory changes?')))) return;
   $('inventory-panel').hidden = true; $('inventory-content').value = ''; inventoryFile = null; validatedInventory = null;
 };
 function inventoryChanges(result) {
@@ -296,7 +317,7 @@ function inventoryChanges(result) {
 }
 async function updateInventory(save) {
   if (!inventoryFile || inventoryBusy || !$('inventory-form').reportValidity()) return;
-  if (save && (!validatedInventory || !window.confirm('Save inventory.ini with this validated inventory?\n\n' + inventoryChanges(validatedInventory) + '\n\nThe previous file will be backed up.'))) return;
+  if (save && (!validatedInventory || !(await confirmAction('Save inventory.ini with this validated inventory?\n\n' + inventoryChanges(validatedInventory) + '\n\nThe previous file will be backed up.')))) return;
   inventoryBusy = true; $('inventory-content').readOnly = true;
   $('validate-inventory').disabled = true; $('save-inventory').disabled = true;
   $('inventory-status').textContent = save ? 'Validating and saving inventory…' : 'Validating inventory…';
@@ -348,7 +369,7 @@ $('credential-form').onsubmit = async event => {
   finally {payload.password = ''; payload.confirm_password = ''; credentialBusy = false; $('save-credential').disabled = false; $('remove-credential').disabled = false;}
 };
 $('remove-credential').onclick = async () => {
-  if(credentialBusy || !window.confirm('Remove the stored sudo credential? Unattended runs that require it will be unavailable.')) return;
+  if(credentialBusy || !(await confirmAction('Remove the stored sudo credential? Unattended runs that require it will be unavailable.'))) return;
   credentialBusy = true; $('save-credential').disabled = true; $('remove-credential').disabled = true;
   try {
     showCredential(await api('/api/scheduler-credential/remove', {}));
@@ -405,9 +426,9 @@ async function scheduleAction(item, action) {
     $('save-schedule').textContent = item.enabled ? 'Save enabled schedule' : 'Save paused schedule';
     $('cancel-schedule-edit').hidden = false; $('schedule-name').focus(); return;
   }
-  if(action === 'toggle' && !window.confirm(`${item.enabled ? 'Pause' : 'Enable'} recurring runs?\n\n${scheduleSummary(item)}`)) return;
-  if(action === 'run' && !window.confirm(`Run this schedule ONCE NOW?\n\n${scheduleSummary(item)}\n\nThis does not enable or change its recurring time.`)) return;
-  if(action === 'remove' && !window.confirm(`Delete schedule "${item.name}"? Its saved run history will remain.`)) return;
+  if(action === 'toggle' && !(await confirmAction(`${item.enabled ? 'Pause' : 'Enable'} recurring runs?\n\n${scheduleSummary(item)}`))) return;
+  if(action === 'run' && !(await confirmAction(`Run this schedule ONCE NOW?\n\n${scheduleSummary(item)}\n\nThis does not enable or change its recurring time.`))) return;
+  if(action === 'remove' && !(await confirmAction(`Delete schedule "${item.name}"? Its saved run history will remain.`))) return;
   scheduleBusy = true;
   try {
     await api('/api/schedules/' + action, {id:item.id, version:item.version, ...(action === 'toggle' ? {enabled:!item.enabled} : {})});
@@ -427,7 +448,7 @@ $('schedule-form').onsubmit = async event => {
     target:$('schedule-target').value, cadence:$('schedule-cadence').value, weekday:Number($('schedule-weekday').value),
     time:$('schedule-time').value, timezone:$('schedule-timezone').value.trim(), mode:$('schedule-mode').value,
     use_credential:$('schedule-credential').checked, enabled:$('schedule-enabled').checked};
-  if(spec.enabled && !window.confirm('Save and ENABLE recurring runs?\n\n' + scheduleSummary(spec))) return;
+  if(spec.enabled && !(await confirmAction('Save and ENABLE recurring runs?\n\n' + scheduleSummary(spec)))) return;
   scheduleBusy = true; $('save-schedule').disabled = true;
   try {
     const saved = await api('/api/schedules/save', spec);
@@ -502,7 +523,7 @@ $('restore-backup').onclick = async () => {
   if(backupBusy || editorBusy || inventoryBusy || !backupPreview) return;
   if(dirtyEditor() || dirtyInventory()) {$('backup-status').textContent = 'Save or cancel your editor drafts before restoring a backup.'; return;}
   const preview = backupPreview;
-  if(!window.confirm(`Restore ${preview.name} from ${runTime(preview.created)}?\n\nThe current file will be backed up before replacement. Ansible will validate the saved version first.`)) return;
+  if(!(await confirmAction(`Restore ${preview.name} from ${runTime(preview.created)}?\n\nThe current file will be backed up before replacement. Ansible will validate the saved version first.`))) return;
   backupBusy = true; $('restore-backup').disabled = true;
   $('backup-status').textContent = 'Validating and restoring…';
   try {
@@ -522,7 +543,7 @@ $('restore-backup').onclick = async () => {
 $('delete-backup').onclick = async () => {
   if(backupBusy || !backupPreview) return;
   const preview = backupPreview;
-  if(!window.confirm(`Permanently delete this backup?\n\n${preview.name} · ${runTime(preview.created)}\n${preview.id}\n\nThe current working file and other backups will remain unchanged. This cannot be undone.`)) return;
+  if(!(await confirmAction(`Permanently delete this backup?\n\n${preview.name} · ${runTime(preview.created)}\n${preview.id}\n\nThe current working file and other backups will remain unchanged. This cannot be undone.`))) return;
   backupBusy = true; $('delete-backup').disabled = true; $('restore-backup').disabled = true;
   $('backup-status').textContent = 'Deleting backup…';
   try {
