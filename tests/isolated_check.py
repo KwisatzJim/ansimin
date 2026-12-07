@@ -57,7 +57,7 @@ def main():
         server.sessions, server.attempts, server.lock = {}, [], threading.Lock()
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(state / 'cert.pem', state / 'key.pem')
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.enable_tls(context)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:

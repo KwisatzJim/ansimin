@@ -586,6 +586,23 @@ class Runs:
 class Server(ThreadingHTTPServer):
     daemon_threads = True
 
+    def enable_tls(self, context):
+        self.socket = context.wrap_socket(
+            self.socket, server_side=True, do_handshake_on_connect=False,
+        )
+
+    def process_request_thread(self, request, client_address):
+        if isinstance(request, ssl.SSLSocket):
+            # Run the handshake in the worker and bound the time spent waiting for it.
+            request.settimeout(10)
+            try:
+                request.do_handshake()
+            except OSError:
+                self.close_request(request)
+                return
+            request.settimeout(None)
+        super().process_request_thread(request, client_address)
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
@@ -812,7 +829,7 @@ def main():
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(args.state / 'cert.pem', args.state / 'key.pem')
-    server.socket = context.wrap_socket(server.socket, server_side=True)
+    server.enable_tls(context)
     server.notifications.start()
     server.scheduler.start()
     try:
