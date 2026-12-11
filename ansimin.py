@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 import re
+import selectors
 from pathlib import Path
 import secrets
 import signal
@@ -25,6 +26,11 @@ from notifications import Notifications
 ROOT = Path(__file__).resolve().parent
 SESSION_LIFETIME_SECONDS = 7 * 24 * 60 * 60
 BACKUP_SIZE_LIMIT = 256 * 1024
+TLS_HANDSHAKE_TIMEOUT_SECONDS = 10
+HTTP_IDLE_TIMEOUT_SECONDS = 10
+CANCEL_GRACE_SECONDS = 5
+CANCEL_DRAIN_SECONDS = 0.5
+RUN_CHECK_INTERVAL_SECONDS = 0.1
 
 
 def inventory(workspace, executable):
@@ -392,7 +398,7 @@ class Runs:
         self.notifications = notifications
         self.lock = threading.Lock()
         self.job = history.latest() if history else None
-        self.process = None
+        self.cancel_requested = None
         self.last_persisted = 0
 
     def snapshot(self):
@@ -466,9 +472,8 @@ class Runs:
                     self.job = previous
                     raise
                 self.last_persisted = time.monotonic()
-            self.process = None
-            job_id = self.job['id']
-        threading.Thread(target=self.execute, args=(command, password, job_id), daemon=True).start()
+            cancel_requested = self.cancel_requested = threading.Event()
+        threading.Thread(target=self.execute, args=(command, password, cancel_requested), daemon=True).start()
         return self.snapshot()
 
     def append(self, text):
@@ -489,7 +494,7 @@ class Runs:
                 # Keep execution and cancellation available if storage becomes unavailable.
                 self.job['history_error'] = True
 
-    def execute(self, command, password, job_id):
+    def execute(self, command, password, cancel_requested):
         secret_fd = None
         process = None
         exit_code = None
@@ -513,35 +518,33 @@ class Runs:
                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                        stderr=subprocess.STDOUT, start_new_session=True,
                                        close_fds=True)
-            with self.lock:
-                self.process = process
-                cancelling = self.job['status'] == 'cancelling'
-            if cancelling:
-                self.stop_process(process)
             import codecs
             decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
             pending = ''
-            while True:
-                chunk = os.read(process.stdout.fileno(), 4096)
-                pending += decoder.decode(chunk, final=not chunk)
+            for chunk in self.output_chunks(process, cancel_requested):
+                pending += decoder.decode(chunk)
                 if password:
                     pending = pending.replace(password, '[REDACTED]')
-                if not chunk:
-                    self.append(pending)
-                    break
                 # Retain a tail so secrets spanning read boundaries are redacted too.
                 keep = max(len(password) - 1, 0)
                 if len(pending) > keep:
                     end = len(pending) - keep
                     self.append(pending[:end])
                     pending = pending[end:]
+            pending += decoder.decode(b'', final=True)
+            if password:
+                pending = pending.replace(password, '[REDACTED]')
+            if not password or not cancel_requested.is_set():
+                # Cancelled output can end in a partial password. Discard the
+                # unpublished redaction tail instead of persisting it.
+                self.append(pending)
             exit_code = process.wait()
             outcome = 'succeeded' if exit_code == 0 else 'failed'
         except Exception:
             # Exception details can contain subprocess arguments or credential-bearing output.
             self.append('\nUnable to execute this job. Check Ansible installation and service permissions.\n')
-            if process and process.poll() is None:
-                self.signal_process(process, signal.SIGKILL)
+            if process is not None and process.returncode is None:
+                self.signal_process_group(process, signal.SIGKILL)
                 process.wait()
         finally:
             if secret_fd is not None:
@@ -553,37 +556,78 @@ class Runs:
                 self.job['exit_code'] = exit_code
                 self.job['status'] = 'cancelled' if self.job['status'] == 'cancelling' else outcome
                 self.job['finished'] = time.time()
-                self.process = None
+                self.cancel_requested = None
                 self.persist_locked()
                 completed = dict(self.job)
             if self.notifications:
                 self.notifications.run(completed)
 
     @staticmethod
-    def signal_process(process, sig=signal.SIGTERM):
-        if process.poll() is None:
-            try:
-                os.killpg(process.pid, sig)
-            except ProcessLookupError:
-                pass
+    def signal_process_group(process, sig):
+        # The worker still owns the unreaped leader PID, so it cannot have
+        # been reused for an unrelated group even if the leader has exited.
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            # macOS can report EPERM when only the dead leader remains.
+            # Identify that case without releasing ownership of its PID.
+            exited = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            if exited is None:
+                raise
 
-    def stop_process(self, process):
-        self.signal_process(process)
-        timer = threading.Timer(5, self.signal_process, args=(process, signal.SIGKILL))
-        timer.daemon = True
-        timer.start()
+    def output_chunks(self, process, cancel_requested):
+        fd = process.stdout.fileno()
+        os.set_blocking(fd, False)
+        eof = False
+        kill_at = None
+        stop_draining_at = None
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_READ)
+            while True:
+                now = time.monotonic()
+                if kill_at is None and cancel_requested.is_set():
+                    self.signal_process_group(process, signal.SIGTERM)
+                    kill_at = now + CANCEL_GRACE_SECONDS
+                if kill_at is not None:
+                    if stop_draining_at is None and now >= kill_at:
+                        self.signal_process_group(process, signal.SIGKILL)
+                        stop_draining_at = now + CANCEL_DRAIN_SECONDS
+                    if stop_draining_at is not None and (eof or now >= stop_draining_at):
+                        return
+                elif eof:
+                    # A job may close its output before it exits. Stay able
+                    # to observe cancellation while waiting for the leader.
+                    with self.lock:
+                        if not cancel_requested.is_set() and process.poll() is not None:
+                            self.cancel_requested = None
+                            return
+                    cancel_requested.wait(RUN_CHECK_INTERVAL_SECONDS)
+                    continue
+
+                if eof:
+                    time.sleep(RUN_CHECK_INTERVAL_SECONDS)
+                elif selector.select(RUN_CHECK_INTERVAL_SECONDS):
+                    try:
+                        chunk = os.read(fd, 4096)
+                    except BlockingIOError:
+                        continue
+                    if chunk:
+                        yield chunk
+                    else:
+                        eof = True
+                        selector.unregister(fd)
 
     def cancel(self, job_id):
         with self.lock:
             if not self.job or self.job['id'] != job_id:
                 raise ValueError('Job not found')
-            if self.job['status'] not in ('running', 'cancelling'):
+            if self.job['status'] != 'running' or self.cancel_requested is None:
                 return
             self.job['status'] = 'cancelling'
+            self.cancel_requested.set()
             self.persist_locked()
-            process = self.process
-        if process:
-            self.stop_process(process)
 
 
 class Server(ThreadingHTTPServer):
@@ -597,13 +641,13 @@ class Server(ThreadingHTTPServer):
     def process_request_thread(self, request, client_address):
         if isinstance(request, ssl.SSLSocket):
             # Run the handshake in the worker and bound the time spent waiting for it.
-            request.settimeout(10)
+            request.settimeout(TLS_HANDSHAKE_TIMEOUT_SECONDS)
             try:
                 request.do_handshake()
             except OSError:
                 self.close_request(request)
                 return
-            request.settimeout(None)
+        request.settimeout(HTTP_IDLE_TIMEOUT_SECONDS)
         super().process_request_thread(request, client_address)
 
 

@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import tempfile
+import threading
 import os
 import sys
 import time
@@ -21,14 +22,15 @@ class TlsServerTests(unittest.TestCase):
             self.assertIs(server.socket, context.wrap_socket.return_value)
             server.socket = listener
 
-    def test_worker_applies_handshake_deadline(self):
+    def test_worker_applies_handshake_and_http_idle_timeouts(self):
         request = Mock(spec=ansimin.ssl.SSLSocket)
         address = ('127.0.0.1', 12345)
         with ansimin.Server(('127.0.0.1', 0), ansimin.Handler, bind_and_activate=False) as server:
             with patch.object(ansimin.ThreadingHTTPServer, 'process_request_thread') as handle:
                 server.process_request_thread(request, address)
                 self.assertEqual(request.mock_calls, [
-                    call.settimeout(10), call.do_handshake(), call.settimeout(None),
+                    call.settimeout(ansimin.TLS_HANDSHAKE_TIMEOUT_SECONDS),
+                    call.do_handshake(), call.settimeout(ansimin.HTTP_IDLE_TIMEOUT_SECONDS),
                 ])
                 handle.assert_called_once_with(request, address)
 
@@ -79,6 +81,10 @@ class RunTests(unittest.TestCase):
         self.executable.write_text(f'#!{sys.executable}\nimport sys,time\nprint("started", flush=True)\ntime.sleep(1)\nprint("finished", flush=True)\n')
         self.executable.chmod(0o700)
         self.runs = ansimin.Runs(self.root, str(self.executable))
+        for constant in ('CANCEL_GRACE_SECONDS', 'CANCEL_DRAIN_SECONDS'):
+            timing = patch.object(ansimin, constant, 0.2)
+            timing.start()
+            self.addCleanup(timing.stop)
         self.inventory = patch('ansimin.inventory', return_value={'hosts': [{'name': 'pi'}], 'groups': []})
         self.inventory.start()
         self.addCleanup(self.inventory.stop)
@@ -116,7 +122,120 @@ class RunTests(unittest.TestCase):
         self.executable.write_text(f'#!{sys.executable}\nimport time\ntime.sleep(30)\n')
         job = self.start()
         self.runs.cancel(job['id'])
+        result = self.wait()
+        self.assertEqual(result['status'], 'cancelled')
+        self.assertEqual(result['exit_code'], -ansimin.signal.SIGTERM)
+
+    def test_cancellation_escalates_after_leader_exits(self):
+        child_command = """import signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open('heartbeat', 'a', buffering=1) as heartbeat:
+    print('descendant ready', flush=True)
+    for _ in range(100):
+        heartbeat.write('alive\\n')
+        time.sleep(.05)
+"""
+        self.executable.write_text(
+            f'#!{sys.executable}\nimport subprocess, sys, time\n'
+            f'subprocess.Popen([sys.executable, "-c", {child_command!r}])\n'
+            'time.sleep(5)\n'
+        )
+        job = self.start()
+        deadline = time.monotonic() + 3
+        while 'descendant ready' not in self.runs.snapshot()['output'] and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertIn('descendant ready', self.runs.snapshot()['output'])
+        heartbeat = self.root / 'heartbeat'
+        self.assertGreater(heartbeat.stat().st_size, 0)
+
+        started = time.monotonic()
+        self.runs.cancel(job['id'])
         self.assertEqual(self.wait()['status'], 'cancelled')
+        self.assertLess(time.monotonic() - started, 2)
+        final_heartbeat = heartbeat.stat().st_size
+        time.sleep(.2)
+        self.assertEqual(heartbeat.stat().st_size, final_heartbeat)
+
+        self.executable.write_text(f'#!{sys.executable}\nprint("next job")\n')
+        self.start()
+        self.assertEqual(self.wait()['status'], 'succeeded')
+        self.assertEqual(self.runs.snapshot()['output'], 'next job\n')
+
+    def test_cancel_drain_stops_when_a_writer_keeps_the_pipe_open(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, write_fd)
+        cancel_requested = threading.Event()
+        cancel_requested.set()
+        with os.fdopen(read_fd, 'rb') as stream:
+            process = Mock(stdout=stream)
+            started = time.monotonic()
+            with patch.object(self.runs, 'signal_process_group') as send_signal:
+                self.assertEqual(list(self.runs.output_chunks(process, cancel_requested)), [])
+                self.assertEqual(send_signal.call_args_list, [
+                    call(process, ansimin.signal.SIGTERM), call(process, ansimin.signal.SIGKILL),
+                ])
+            self.assertLess(time.monotonic() - started, 2)
+
+    def test_cancellation_after_the_job_closes_output(self):
+        self.executable.write_text(
+            f'#!{sys.executable}\nimport os,time\n'
+            'print("closing output", flush=True)\nos.close(1)\nos.close(2)\ntime.sleep(5)\n'
+        )
+        job = self.start()
+        deadline = time.monotonic() + 3
+        while 'closing output' not in self.runs.snapshot()['output'] and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertIn('closing output', self.runs.snapshot()['output'])
+        started = time.monotonic()
+        self.runs.cancel(job['id'])
+        self.assertEqual(self.wait()['status'], 'cancelled')
+        self.assertLess(time.monotonic() - started, 2)
+
+    def test_late_cancel_does_not_relabel_a_reaped_job(self):
+        self.executable.write_text(f'#!{sys.executable}\nprint("finished")\n')
+        reaped = threading.Event()
+        finish = threading.Event()
+        append_original = self.runs.append
+
+        def pause_after_reap(text):
+            if not text:
+                reaped.set()
+                finish.wait(3)
+            append_original(text)
+
+        with patch.object(self.runs, 'append', side_effect=pause_after_reap):
+            job = self.start()
+            try:
+                self.assertTrue(reaped.wait(3))
+                self.runs.cancel(job['id'])
+                self.assertEqual(self.runs.snapshot()['status'], 'running')
+            finally:
+                finish.set()
+            self.assertEqual(self.wait()['status'], 'succeeded')
+
+    def test_cancellation_does_not_persist_a_partial_password(self):
+        password = 'dummy-secret-for-test'
+        prefix = password[:12]
+        self.runs.history = ansimin.History(self.root / 'state')
+        self.executable.write_text(
+            f'#!{sys.executable}\nimport time\n'
+            f'print({"started " * 12 + prefix!r}, end="", flush=True)\n'
+            'time.sleep(5)\n'
+        )
+        # Use a disposable stand-in file to exercise this on macOS as well.
+        with tempfile.TemporaryFile() as secret, patch.object(
+            ansimin.os, 'memfd_create', create=True, return_value=os.dup(secret.fileno())
+        ), patch.object(ansimin.os, 'MFD_CLOEXEC', create=True, new=0):
+            job = self.start(sudo_password=password)
+            deadline = time.monotonic() + 3
+            while 'started' not in self.runs.snapshot()['output'] and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertIn('started', self.runs.snapshot()['output'])
+            self.runs.cancel(job['id'])
+            self.assertEqual(self.wait()['status'], 'cancelled')
+
+        self.assertNotIn(prefix, self.runs.snapshot()['output'])
+        self.assertNotIn(prefix, self.runs.history.get(job['id'])['output'])
 
     def test_rejects_invalid_run_inputs(self):
         for changes in ({'target': 'pi; touch /tmp/oops'}, {'target': ''}, {'playbook': '../safe.yml'},

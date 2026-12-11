@@ -180,6 +180,10 @@ SSH connectivity. Playbook edits preserve permission bits but ownership becomes
 the service user. Roles, external variable files and vaulted content are outside
 the browser editors.
 
+Cancelling an active Ansible run gives its local process group five seconds to
+stop cleanly before sending a forced stop. Ansimin then finishes collecting any
+available cancellation output within a short deadline.
+
 ## Backups and history
 
 **Backups** lists earlier file versions. Preview the proposed changes before
@@ -268,8 +272,10 @@ built-in public hosting configuration.
 
 Sessions expire seven days after sign-in or when Ansimin restarts. Cookies are Secure, HttpOnly and
 SameSite=Strict. Write requests require same-origin headers; logins have a global
-rate limit. TLS protects browser traffic. The server uses Python's standard-library
-HTTP implementation; this project has not undergone an independent security audit.
+rate limit. TLS protects browser traffic. The server gives TLS handshakes up to
+10 seconds and closes HTTP connections that stall for 10 seconds while reading
+a request or writing a response. It uses Python's standard-library HTTP
+implementation and has not undergone an independent security audit.
 
 Runtime state includes the password hash, TLS key/certificate, history and schedule
 databases, notification settings/outbox, file backups and optional encrypted sudo
